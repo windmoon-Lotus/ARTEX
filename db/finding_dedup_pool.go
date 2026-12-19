@@ -1,8 +1,10 @@
 package db
 
 import (
+	"database/sql"
 	"encoding/json"
 	"strings"
+	"time"
 )
 
 // prefixedNodeCols mirrors nodeCols with an alias, for queries that join
@@ -11,27 +13,102 @@ const prefixedNodeCols = `n.id, n.kind, n.payload, n.priority, n.state, ` +
 	`COALESCE(n.origin,''), COALESCE(n.owner,''), COALESCE(n.blocked_reason,''), ` +
 	`COALESCE(n.delete_reason,''), n.created_at`
 
-// FindingsSharingAssets returns finding nodes from OTHER tasks that are anchored to
-// at least one of assetIDs.
-//
-// ListByKindWithSources covers the task's own findings plus its directly related
-// tasks (task_relations). Two tasks run independently against the same target are
-// NOT related, so a defect registered in one and re-registered in the other is
-// invisible to a dedup check built only on that pool — measured live: three such
-// duplicates across two tasks, all answered "distinct" because the question never
-// offered them. Assets are the join that catches them.
-//
-// Returned nodes carry Inherited=true and SourceTaskID so callers can mark them as
-// belonging to another task (read-only for extension).
+const findingDedupSelectCols = `
+	n.id, COALESCE(n.kind,''), n.payload, COALESCE(n.priority,9), COALESCE(n.state,'confirmed'),
+	COALESCE(n.origin,''), COALESCE(n.owner,''), COALESCE(n.blocked_reason,''),
+	COALESCE(n.delete_reason,''), n.created_at,
+	f.id, COALESCE(f.task_id,0), f.vulnclass, COALESCE(f.name,''), f.severity,
+	f.summary, f.evidence, COALESCE(f.worker,''), COALESCE(f.status,'pending'), f.created_at`
+
+func scanDedupFindingNodes(rows *sql.Rows) ([]*Node, error) {
+	var out []*Node
+	for rows.Next() {
+		var (
+			nodeID        sql.NullInt64
+			kind          string
+			payload       []byte
+			priority      int
+			state         string
+			origin        string
+			owner         string
+			blockedReason string
+			deleteReason  string
+			nodeCreated   sql.NullTime
+
+			findingID  int64
+			taskID     int64
+			vulnClass  string
+			name       string
+			severity   string
+			summary    string
+			evidence   string
+			worker     string
+			status     string
+			fCreatedAt time.Time
+		)
+		if err := rows.Scan(
+			&nodeID, &kind, &payload, &priority, &state, &origin, &owner,
+			&blockedReason, &deleteReason, &nodeCreated,
+			&findingID, &taskID, &vulnClass, &name, &severity,
+			&summary, &evidence, &worker, &status, &fCreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		n := &Node{
+			Kind:          KindFinding,
+			Priority:      priority,
+			State:         state,
+			Origin:        origin,
+			Owner:         owner,
+			BlockedReason: blockedReason,
+			DeleteReason:  deleteReason,
+			CreatedAt:     fCreatedAt,
+			FindingID:     findingID,
+			SourceTaskID:  taskID,
+			Inherited:     true,
+		}
+		if nodeID.Valid && len(payload) > 0 {
+			n.ID = nodeID.Int64
+			if kind != "" {
+				n.Kind = kind
+			}
+			n.Payload = payload
+			if nodeCreated.Valid {
+				n.CreatedAt = nodeCreated.Time
+			}
+		} else {
+			// Finding belongs to an archived or deleted task whose exploration_nodes
+			// were compacted/removed. Synthesize an equivalent payload so both
+			// fingerprint dedup and LLM triage see all historical findings.
+			synth, _ := json.Marshal(map[string]any{
+				"vulnclass": vulnClass,
+				"name":      name,
+				"severity":  severity,
+				"summary":   summary,
+				"status":    status,
+				"evidence": map[string]any{
+					"by":  worker,
+					"poc": evidence,
+				},
+			})
+			n.Payload = synth
+			if n.Origin == "" {
+				n.Origin = worker
+			}
+		}
+		out = append(out, n)
+	}
+	return out, rows.Err()
+}
+
+// FindingsSharingAssets returns finding nodes from OTHER tasks (including
+// archived tasks and task_id=NULL floating findings) anchored to at least one
+// of assetIDs.
 func (s *ExplorationStore) FindingsSharingAssets(assetIDs []int64, excludeTask int64, limit int) ([]*Node, error) {
 	if len(assetIDs) == 0 {
 		return nil, nil
 	}
 	if limit <= 0 {
-		// 50: самый широкий наблюдённый пул по ассету — 31 находка на ассете [1]
-		// (53 находки в графе, 2026-11-22), запас 1.6x; вызывающий всё равно отбирает
-		// из результата не больше triageMaxExisting, так что 50 — верхняя граница запроса.
-		// при превышении: хвост по f.id DESC отбрасывается, вопрос всё равно ограничен.
 		limit = 50
 	}
 	// One containment per asset, OR-joined: asset_ids is a jsonb array and the GIN
@@ -43,32 +120,40 @@ func (s *ExplorationStore) FindingsSharingAssets(assetIDs []int64, excludeTask i
 		ors = append(ors, "f.asset_ids @> $"+itoa(int64(len(args)))+"::jsonb")
 	}
 	args = append(args, limit)
-	q := `SELECT ` + prefixedNodeCols + `, f.id, f.task_id
+	q := `SELECT ` + findingDedupSelectCols + `
 	      FROM findings f
-	      JOIN exploration_nodes n ON n.id = f.node_id
-	      WHERE f.task_id <> $1 AND (` + strings.Join(ors, " OR ") + `)
+	      LEFT JOIN exploration_nodes n ON n.id = f.node_id
+	      WHERE COALESCE(f.task_id, 0) <> $1 AND (` + strings.Join(ors, " OR ") + `)
 	      ORDER BY f.id DESC LIMIT $` + itoa(int64(len(args)))
 	rows, err := s.db.Query(q, args...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var out []*Node
-	for rows.Next() {
-		var n Node
-		var payload []byte
-		var findingID, taskID int64
-		if err := rows.Scan(&n.ID, &n.Kind, &payload, &n.Priority, &n.State, &n.Origin, &n.Owner,
-			&n.BlockedReason, &n.DeleteReason, &n.CreatedAt, &findingID, &taskID); err != nil {
-			return nil, err
-		}
-		n.Payload = payload
-		n.FindingID = findingID
-		n.SourceTaskID = taskID
-		n.Inherited = true
-		out = append(out, &n)
+	return scanDedupFindingNodes(rows)
+}
+
+// FindingsForCompanies returns hot findings belonging to companyIDs from OTHER
+// tasks (including archived tasks and findings without live asset links), strictly
+// scoped to those companies for multi-SRC isolation.
+func (s *ExplorationStore) FindingsForCompanies(companyIDs []int64, excludeTask int64, limit int) ([]*Node, error) {
+	if len(companyIDs) == 0 {
+		return nil, nil
 	}
-	return out, rows.Err()
+	if limit <= 0 {
+		limit = 100
+	}
+	q := `SELECT ` + findingDedupSelectCols + `
+	      FROM findings f
+	      LEFT JOIN exploration_nodes n ON n.id = f.node_id
+	      WHERE COALESCE(f.task_id, 0) <> $1 AND f.company_id = ANY($2::bigint[])
+	      ORDER BY f.id DESC LIMIT $3`
+	rows, err := s.db.Query(q, excludeTask, formatBigintArray(companyIDs), limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanDedupFindingNodes(rows)
 }
 
 // FindingDedupMeta carries the finding metadata needed by deterministic

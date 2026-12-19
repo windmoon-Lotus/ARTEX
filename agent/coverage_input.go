@@ -15,6 +15,7 @@ import (
 type coverageInput struct {
 	db.CoverageEntry
 	DiscoveryArtifact *DiscoveryArtifact `json:"discovery_artifact"`
+	RevisitAfterDays  int                `json:"revisit_after_days"`
 }
 
 // decodeCoverageInput parses record_coverage input. The published schema

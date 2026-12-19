@@ -60,7 +60,14 @@ func (d *DB) CompleteTaskArchive(
 	if err != nil {
 		return err
 	}
-	statsRaw, err := json.Marshal(snapshot.AggregateStats)
+	statsCopy := maps.Clone(snapshot.AggregateStats)
+	if statsCopy == nil {
+		statsCopy = map[string]any{}
+	}
+	// Findings stay hot in PostgreSQL across task archiving so company knowledge,
+	// UI lists, and cross-task deduplication remain live without restoring cold tasks.
+	statsCopy["findings_kept_hot"] = true
+	statsRaw, err := json.Marshal(statsCopy)
 	if err != nil {
 		return err
 	}
@@ -134,7 +141,23 @@ WHERE relation.source_task_id=$1 LIMIT 1`, taskID).Scan(&dependent)
 	if _, err := tx.Exec(`DELETE FROM side_question_sessions WHERE task_id=$1`, taskID); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`DELETE FROM findings WHERE task_id=$1`, taskID); err != nil {
+	// Preserve company attribution before task_scope is compacted, then keep
+	// findings (and their traffic evidence) hot in PostgreSQL while unlinking the
+	// compacted exploration_nodes.
+	if companyID, cErr := ResolveSingleTaskCompanyIDTx(tx, taskID); cErr != nil {
+		return cErr
+	} else if companyID != nil {
+		if _, err := tx.Exec(`UPDATE findings SET company_id=$2 WHERE task_id=$1 AND company_id IS NULL`, taskID, *companyID); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`UPDATE coverage_ledger SET company_id=$2 WHERE task_id=$1 AND company_id IS NULL`, taskID, *companyID); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`UPDATE task_credentials SET company_id=$2 WHERE task_id=$1 AND company_id IS NULL`, taskID, *companyID); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.Exec(`UPDATE findings SET node_id=NULL WHERE task_id=$1`, taskID); err != nil {
 		return err
 	}
 	for _, statement := range []struct {
@@ -363,10 +386,11 @@ FROM task_archives a WHERE a.id=$1 AND a.task_id=s.task_id AND a.aggregate_stats
 	} else {
 		warnings = append(warnings, warning...)
 	}
-	for _, table := range []string{"task_asset_links", "findings"} {
-		if err := insertArchiveRows(tx, table, remappedTables[table]); err != nil {
-			return nil, fmt.Errorf("restore %s: %w", table, err)
-		}
+	if err := insertArchiveRows(tx, "task_asset_links", remappedTables["task_asset_links"]); err != nil {
+		return nil, fmt.Errorf("restore task_asset_links: %w", err)
+	}
+	if err := restoreArchivedFindingsTx(tx, remappedTables["findings"]); err != nil {
+		return nil, fmt.Errorf("restore findings: %w", err)
 	}
 	if err := restoreFindingTrafficTx(tx, snapshot); err != nil {
 		return nil, fmt.Errorf("restore finding traffic: %w", err)
@@ -899,6 +923,39 @@ WHERE archive.id=$1 FOR UPDATE OF archive,task`, archiveID).Scan(&taskID, &expID
 	return tx.Commit()
 }
 
+// restoreArchivedFindingsTx inserts findings from legacy cold archives and, for
+// findings that stayed hot while the task was archived, re-links node_id without
+// overwriting triage status, report edits, or company attribution made in the meantime.
+func restoreArchivedFindingsTx(tx *sql.Tx, raw json.RawMessage) error {
+	raw, err := fillArchiveDefaults("findings", raw)
+	if err != nil {
+		return err
+	}
+	if rawRowCount(raw) == 0 {
+		return nil
+	}
+	rows, err := decodeArchiveRows(raw)
+	if err != nil {
+		return err
+	}
+	for _, row := range rows {
+		if cid, ok := jsonInt64(row["company_id"]); ok && cid > 0 && !rowExists(tx, "companies", cid) {
+			row["company_id"] = nil
+		}
+	}
+	raw, err = json.Marshal(rows)
+	if err != nil {
+		return err
+	}
+	_, err = tx.Exec(`
+INSERT INTO findings
+SELECT * FROM json_populate_recordset(NULL::findings, $1::json)
+ON CONFLICT (id) DO UPDATE SET
+    node_id = COALESCE(EXCLUDED.node_id, findings.node_id),
+    company_id = COALESCE(findings.company_id, EXCLUDED.company_id)`, string(raw))
+	return err
+}
+
 // ArchivedAggregateStats returns compact summaries used by global dashboards so
 // cold data does not disappear from historical totals.
 func (d *DB) ArchivedAggregateStats() ([]json.RawMessage, error) {
@@ -906,6 +963,31 @@ func (d *DB) ArchivedAggregateStats() ([]json.RawMessage, error) {
 FROM task_archives archive
 JOIN tasks task ON task.id=archive.task_id
 WHERE task.archived_at IS NOT NULL`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []json.RawMessage
+	for rows.Next() {
+		var raw json.RawMessage
+		if err := rows.Scan(&raw); err != nil {
+			return nil, err
+		}
+		out = append(out, raw)
+	}
+	return out, rows.Err()
+}
+
+// ArchivedColdFindingStats returns aggregate_stats only for archives whose
+// findings are NOT already present in the hot findings table (preventing
+// double-counting once findings remain hot across archiving or are rehydrated).
+func (d *DB) ArchivedColdFindingStats() ([]json.RawMessage, error) {
+	rows, err := d.Query(`SELECT archive.aggregate_stats
+FROM task_archives archive
+JOIN tasks task ON task.id=archive.task_id
+WHERE task.archived_at IS NOT NULL
+  AND COALESCE((archive.aggregate_stats->>'findings_kept_hot')::boolean, false) = false
+  AND NOT EXISTS (SELECT 1 FROM findings f WHERE f.task_id = archive.task_id)`)
 	if err != nil {
 		return nil, err
 	}

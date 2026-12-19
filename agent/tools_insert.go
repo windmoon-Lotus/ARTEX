@@ -773,6 +773,11 @@ func (t *ToolSet) WorkerTools() []actool.CoreTool {
 		t.leaseStatus(),
 		t.waitForLease(),
 		t.taskBriefTool(),
+		// Cross-run company knowledge (read-only for workers so they can check
+		// historical findings, negative coverage conclusions, and workstream briefs).
+		t.searchCompanyKnowledge(),
+		t.listCompanyCoverageGaps(),
+		t.getWorkstreamBrief(),
 		// The following tools are still [not given] to workers, reserved for
 		// planner/main (reading context, cross-work retrospection are planning duties; a
 		// worker only executes and writes back its single intent):
@@ -802,6 +807,10 @@ func (t *ToolSet) MainAgentTools() []actool.CoreTool {
 		// list_untested_assets: query untested assets in this task's scope on demand
 		// (by type + paginated), and decide on supplementary testing yourself.
 		t.listUntestedAssets(),
+		t.searchCompanyKnowledge(),
+		t.listCompanyCoverageGaps(),
+		t.getWorkstreamBrief(),
+		t.updateWorkstreamBrief(),
 	}
 }
 

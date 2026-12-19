@@ -7,9 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
@@ -72,6 +74,8 @@ func (s *Server) hostTools(ctx context.Context) ([]actool.CoreTool, map[string][
 func (s *Server) orchestrationTools() []actool.CoreTool {
 	return []actool.CoreTool{
 		s.toolListTasks(),
+		s.toolGetTaskSummary(),
+		s.toolGetCompanyBrief(),
 		s.toolListLLMProfiles(),
 		s.toolSpawnTask(),
 		s.toolPauseTask(),
@@ -203,22 +207,89 @@ func (s *Server) buildDomainReg() map[string]actool.CoreTool {
 
 // --- tools ---
 
+func clipPreview(s string, maxRunes int) string {
+	s = strings.Join(strings.Fields(s), " ")
+	if maxRunes <= 0 || utf8.RuneCountInString(s) <= maxRunes {
+		return s
+	}
+	return string([]rune(s)[:maxRunes]) + "..."
+}
+
 func (s *Server) toolListTasks() actool.CoreTool {
 	return roTool("list_tasks",
-		"List all tasks (id/description/goal/status/run duration/parent task/LLM profile). The orchestration agent uses it to keep the big picture, see which tasks have been stuck too long, and which LLM each task uses. Run duration: running = created→now, terminal = created→last activity (seconds). llm_profile: the profile name used by the task's planner/worker; (active profile) = follows the global active one.",
-		objSchema(map[string]any{}),
-		func(context.Context, json.RawMessage) (actool.Result, error) {
+		"List live tasks with filtering, pagination, and compact previews (prevents context overflow on long-running deployments). By default returns at most 20 tasks with truncated goal_preview (140 chars); pass include_goal=true or call get_task_summary(task_id) when you need the full goal text. Supports filtering by status (running/paused/done/timeout/failed/created/active/terminal), company_id, category_id, and keyword query.",
+		objSchema(map[string]any{
+			"status":       strParam("optional status filter: running, paused, done, timeout, failed, created, active (non-terminal), or terminal (done/failed/timeout)"),
+			"company_id":   map[string]any{"type": "integer", "description": "optional company id filter (only tasks attached to this company)"},
+			"category_id":  map[string]any{"type": "integer", "description": "optional task category (workstream) id filter"},
+			"query":        strParam("optional case-insensitive keyword matched against task name, description, or goal"),
+			"limit":        map[string]any{"type": "integer", "description": "page size (default 20, max 100)"},
+			"offset":       map[string]any{"type": "integer", "description": "pagination offset (default 0)"},
+			"include_goal": map[string]any{"type": "boolean", "description": "include full goal text instead of 140-char goal_preview (default false)"},
+		}),
+		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+			var a struct {
+				Status      string `json:"status"`
+				CompanyID   int64  `json:"company_id"`
+				CategoryID  int64  `json:"category_id"`
+				Query       string `json:"query"`
+				Limit       int    `json:"limit"`
+				Offset      int    `json:"offset"`
+				IncludeGoal bool   `json:"include_goal"`
+			}
+			if len(in) > 0 {
+				_ = json.Unmarshal(in, &a)
+			}
+			if a.Limit <= 0 {
+				a.Limit = 20
+			}
+			if a.Limit > 100 {
+				a.Limit = 100
+			}
+			if a.Offset < 0 {
+				a.Offset = 0
+			}
+			wantStatus := strings.ToLower(strings.TrimSpace(a.Status))
+			wantQuery := strings.ToLower(strings.TrimSpace(a.Query))
+
 			lastAct, _ := s.m.PG().LastActivityAll()
-			// id -> name to resolve each task's pinned LLM profile.
 			profName := map[int64]string{}
 			if profs, err := s.m.pg.ListProfiles(); err == nil {
 				for _, p := range profs {
 					profName[p.ID] = p.Name
 				}
 			}
-			out := make([]map[string]any, 0)
+			matched := make([]map[string]any, 0)
 			for _, t := range s.m.List() {
 				status := s.deriveTaskStatus(t)
+				if wantStatus != "" {
+					switch wantStatus {
+					case "active":
+						if isTerminalStatus(status) {
+							continue
+						}
+					case "terminal":
+						if !isTerminalStatus(status) {
+							continue
+						}
+					default:
+						if status != wantStatus {
+							continue
+						}
+					}
+				}
+				if a.CompanyID > 0 && !slices.Contains(t.CompanyIDs, a.CompanyID) {
+					continue
+				}
+				if a.CategoryID > 0 && (t.CategoryID == nil || *t.CategoryID != a.CategoryID) {
+					continue
+				}
+				if wantQuery != "" {
+					hay := strings.ToLower(t.Name + "\n" + t.Description + "\n" + t.Goal)
+					if !strings.Contains(hay, wantQuery) {
+						continue
+					}
+				}
 				end := lastAct[t.ExpID]
 				if live := s.engine.LastActivity(t.ID); live > end {
 					end = live
@@ -229,7 +300,29 @@ func (s *Server) toolListTasks() actool.CoreTool {
 				} else if end > t.CreatedAt {
 					dur = end - t.CreatedAt
 				}
-				row := map[string]any{"id": t.ID, "description": t.Description, "goal": t.Goal, "status": status, "run_seconds": dur}
+				row := map[string]any{
+					"id":          t.ID,
+					"description": clipPreview(t.Description, 140),
+					"status":      status,
+					"run_seconds": dur,
+				}
+				if t.Name != "" {
+					row["name"] = t.Name
+				}
+				if a.IncludeGoal {
+					row["goal"] = t.Goal
+				} else {
+					row["goal_preview"] = clipPreview(t.Goal, 140)
+				}
+				if t.CategoryID != nil {
+					row["category_id"] = *t.CategoryID
+					if t.CategoryName != "" {
+						row["category_name"] = t.CategoryName
+					}
+				}
+				if len(t.CompanyIDs) > 0 {
+					row["company_ids"] = t.CompanyIDs
+				}
 				if t.ParentRef != "" {
 					row["parent_ref"] = t.ParentRef
 				}
@@ -241,9 +334,93 @@ func (s *Server) toolListTasks() actool.CoreTool {
 				} else {
 					row["llm_profile"] = fmt.Sprintf("#%d(deleted)", *llmState.ProfileID)
 				}
-				out = append(out, row)
+				matched = append(matched, row)
+			}
+			total := len(matched)
+			start := min(a.Offset, total)
+			endIdx := min(start+a.Limit, total)
+			page := matched[start:endIdx]
+			return jsonResult(map[string]any{
+				"total":    total,
+				"returned": len(page),
+				"offset":   start,
+				"limit":    a.Limit,
+				"has_more": endIdx < total,
+				"tasks":    page,
+			})
+		})
+}
+
+func (s *Server) toolGetTaskSummary() actool.CoreTool {
+	return roTool("get_task_summary",
+		"Get detailed metadata and progress summary for a single task (full description, full goal, status, company_ids, category_id, source_task_ids, finding count, coverage entry count, planner progress state). Use this after list_tasks instead of pulling full goals for every task.",
+		objSchema(map[string]any{
+			"task_id": strParam("target task id"),
+		}, "task_id"),
+		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
+			var a struct {
+				TaskID string `json:"task_id"`
+			}
+			if err := json.Unmarshal(in, &a); err != nil {
+				return actool.Errorf("invalid input: " + err.Error()), nil
+			}
+			t, ok := s.m.Task(strings.TrimSpace(a.TaskID))
+			if !ok {
+				return actool.Errorf("task not found: " + a.TaskID), nil
+			}
+			tid, _ := strconv.ParseInt(t.ID, 10, 64)
+			var findingCount, covCount int
+			if tid > 0 {
+				_ = s.m.pg.QueryRow(`SELECT COUNT(*) FROM findings WHERE task_id=$1`, tid).Scan(&findingCount)
+				_ = s.m.pg.QueryRow(`SELECT COUNT(*) FROM coverage_ledger WHERE task_id=$1`, tid).Scan(&covCount)
+			}
+			prog, _ := t.Store.PlanningProgress(ctx)
+			out := map[string]any{
+				"id":               t.ID,
+				"name":             t.Name,
+				"description":      t.Description,
+				"goal":             t.Goal,
+				"status":           s.deriveTaskStatus(t),
+				"company_ids":      t.CompanyIDs,
+				"source_task_ids":  t.SourceTaskIDs,
+				"finding_count":    findingCount,
+				"coverage_count":   covCount,
+				"planner_progress": prog,
+			}
+			if t.CategoryID != nil {
+				out["category_id"] = *t.CategoryID
+				out["category_name"] = t.CategoryName
+			}
+			if t.ParentRef != "" {
+				out["parent_ref"] = t.ParentRef
 			}
 			return jsonResult(out)
+		})
+}
+
+func (s *Server) toolGetCompanyBrief() actool.CoreTool {
+	return roTool("get_company_brief",
+		"Get a compact executive brief for one company (asset counts, hot findings across live & archived tasks, deduplicated coverage ledger stats, follow-up/stale counts, live/archived task counts, workstream briefs, and recent top findings). Use this instead of scanning all tasks when planning or reviewing a long-running SRC target.",
+		objSchema(map[string]any{
+			"company_id":           map[string]any{"type": "integer", "description": "target company id (see list_companies)"},
+			"recent_finding_limit": map[string]any{"type": "integer", "description": "max recent/top findings to include (default 10, max 25)"},
+		}, "company_id"),
+		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+			var a struct {
+				CompanyID          int64 `json:"company_id"`
+				RecentFindingLimit int   `json:"recent_finding_limit"`
+			}
+			if err := json.Unmarshal(in, &a); err != nil {
+				return actool.Errorf("invalid input: " + err.Error()), nil
+			}
+			if a.CompanyID <= 0 {
+				return actool.Errorf("company_id must be a positive integer"), nil
+			}
+			brief, err := s.m.pg.GetCompanyBrief(a.CompanyID, a.RecentFindingLimit)
+			if err != nil {
+				return actool.Errorf("get_company_brief failed: " + err.Error()), nil
+			}
+			return jsonResult(brief)
 		})
 }
 
@@ -642,6 +819,7 @@ func (s *Server) seedOrchestrationTools() {
 	s.refreshRecordFactContract()      // record_fact publishes the current contract texts (one-time per flag)
 	s.seedTaskScopeDescription()       // add_task_scope: "coverage scope, not enforced" replaces the authorization-boundary text
 	s.seedListLLMProfilesDescription() // list_llm_profiles: report the global engine default even when saved profiles are empty
+	s.seedCompanyKnowledgeTools()      // refreshes list_tasks/record_coverage schemas and binds new company knowledge & workstream tools on existing DBs
 	// Note: pentest's default tool bindings need no migration — BuiltinToolSeeds already seeds
 	// list_assets/insert_assets/report_finding/list_findings/list_companies together with
 	// pentest at fresh initialization (no old DBs exist in this project, so no migration).
@@ -776,6 +954,42 @@ func (s *Server) refreshBuiltinToolSchemas() {
 	}
 	_ = s.m.pg.SetSetting(flag, "true")
 	log.Printf("[tools] refreshed orchestration/platform tool schemas to code defaults (one-time)")
+}
+
+// seedCompanyKnowledgeTools refreshes updated orchestration/coverage schemas and
+// binds the new cross-run company knowledge, coverage gap, workstream brief,
+// and Auto summary tools on existing installations (one-time per flag).
+func (s *Server) seedCompanyKnowledgeTools() {
+	const flag = "company_knowledge_tools_v1"
+	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
+		return
+	}
+	// Refresh list_tasks schema & description so existing DBs expose pagination/filtering.
+	for _, t := range []actool.CoreTool{s.toolListTasks(), s.toolGetTaskSummary(), s.toolGetCompanyBrief()} {
+		schema, _ := json.Marshal(t.InputSchema())
+		_ = s.m.pg.SeedTool(t.Name(), t.Description(), schema, json.RawMessage(`["auto"]`))
+		_ = s.m.pg.RefreshToolDefaults(t.Name(), t.Description(), schema)
+	}
+	// Seed/refresh domain company knowledge tools and record_coverage's revisit_after_days param.
+	targetKeys := map[string]bool{
+		"search_company_knowledge":   true,
+		"list_company_coverage_gaps": true,
+		"get_workstream_brief":       true,
+		"update_workstream_brief":    true,
+		"record_coverage":            true,
+		"list_task_credentials":      true,
+	}
+	for _, sd := range agent.BuiltinToolSeeds() {
+		if !targetKeys[sd.Key] {
+			continue
+		}
+		schema, _ := json.Marshal(sd.Schema)
+		bindings, _ := json.Marshal(sd.Agents)
+		_ = s.m.pg.SeedTool(sd.Key, sd.Desc, schema, bindings)
+		_ = s.m.pg.RefreshToolDefaults(sd.Key, sd.Desc, schema)
+	}
+	_ = s.m.pg.SetSetting(flag, "true")
+	log.Printf("[tools] seeded/refreshed company knowledge, coverage gap, workstream, and paginated list_tasks tools")
 }
 
 // unbindGoalMetDefault removes goal_met's default "planner" binding ONCE (guarded by

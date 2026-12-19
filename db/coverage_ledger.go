@@ -62,15 +62,17 @@ func ValidCoverageOutcome(o string) bool {
 
 // CoverageEntry is one agent_reported row: surface + risk_area + outcome + evidence + reason.
 type CoverageEntry struct {
-	Surface   string    `json:"surface"`
-	RiskArea  string    `json:"risk_area"`
-	Actor     string    `json:"actor,omitempty"`
-	Outcome   string    `json:"outcome"`
-	Evidence  string    `json:"evidence"`
-	Reason    string    `json:"reason"`
-	Worker    string    `json:"worker,omitempty"`
-	IntentID  int64     `json:"intent_id,omitempty"`
-	UpdatedAt time.Time `json:"updated_at"`
+	Surface      string     `json:"surface"`
+	RiskArea     string     `json:"risk_area"`
+	Actor        string     `json:"actor,omitempty"`
+	Outcome      string     `json:"outcome"`
+	Evidence     string     `json:"evidence"`
+	Reason       string     `json:"reason"`
+	Worker       string     `json:"worker,omitempty"`
+	IntentID     int64      `json:"intent_id,omitempty"`
+	CompanyID    *int64     `json:"company_id,omitempty"`
+	RevisitAfter *time.Time `json:"revisit_after,omitempty"`
+	UpdatedAt    time.Time  `json:"updated_at"`
 }
 
 // CoverageGap is one open item: a follow-up, an unrecorded mandatory class, or an
@@ -178,15 +180,23 @@ func (s *AssetStore) RecordCoverage(taskID int64, e CoverageEntry) error {
 	if !exists && current >= MaxCoverageRowsPerTask {
 		return fmt.Errorf("coverage ledger full for this task (max %d entries): update an existing surface and risk_area instead", MaxCoverageRowsPerTask)
 	}
+	companyID, err := ResolveSurfaceCompanyIDTx(tx, taskID, e.Surface)
+	if err != nil {
+		return err
+	}
 	args := []any{taskID, e.Surface, e.RiskArea, e.Actor, e.Outcome, e.Evidence, e.Reason, e.Worker, nullID(e.IntentID)}
 	if _, err := tx.Exec(`INSERT INTO coverage_ledger_history(task_id, surface, risk_area, actor, outcome, evidence, reason, worker, intent_id)
 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`, args...); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`INSERT INTO coverage_ledger(task_id, surface, risk_area, actor, outcome, evidence, reason, worker, intent_id)
-VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+	ledgerArgs := append(append([]any{}, args...), companyID, e.RevisitAfter)
+	if _, err := tx.Exec(`INSERT INTO coverage_ledger(task_id, surface, risk_area, actor, outcome, evidence, reason, worker, intent_id, company_id, revisit_after)
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
 ON CONFLICT (task_id, surface, risk_area) DO UPDATE SET actor=EXCLUDED.actor, outcome=EXCLUDED.outcome, evidence=EXCLUDED.evidence,
-  reason=EXCLUDED.reason, worker=EXCLUDED.worker, intent_id=EXCLUDED.intent_id, updated_at=now()`, args...); err != nil {
+  reason=EXCLUDED.reason, worker=EXCLUDED.worker, intent_id=EXCLUDED.intent_id,
+  company_id=COALESCE(EXCLUDED.company_id, coverage_ledger.company_id),
+  revisit_after=COALESCE(EXCLUDED.revisit_after, coverage_ledger.revisit_after),
+  updated_at=now()`, ledgerArgs...); err != nil {
 		return err
 	}
 	if err := syncFrontierFromEntryTx(tx, taskID, e); err != nil {

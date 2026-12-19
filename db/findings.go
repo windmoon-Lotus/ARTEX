@@ -119,11 +119,15 @@ func (d *DB) AddFinding(taskID, nodeID int64, vulnclass, name, severity, summary
 	if nodeID > 0 {
 		nid = &nodeID
 	}
+	companyID, err := ResolveFindingCompanyIDTx(d, taskID, assetIDs)
+	if err != nil {
+		return 0, err
+	}
 	var id int64
-	err := d.QueryRow(
-		`INSERT INTO findings (task_id, node_id, vulnclass, name, severity, summary, evidence, worker, asset_ids)
-		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id`,
-		tid, nid, vulnclass, name, severity, summary, evidence, worker, string(aidsJSON),
+	err = d.QueryRow(
+		`INSERT INTO findings (task_id, node_id, company_id, vulnclass, name, severity, summary, evidence, worker, asset_ids)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING id`,
+		tid, nid, companyID, vulnclass, name, severity, summary, evidence, worker, string(aidsJSON),
 	).Scan(&id)
 	return id, err
 }
@@ -132,7 +136,7 @@ func (d *DB) AddFinding(taskID, nodeID int64, vulnclass, name, severity, summary
 // list query selects, so scanFinding stays in sync across callers.
 const findingSelectCols = `f.id, f.task_id, f.node_id, f.vulnclass, COALESCE(f.name, ''), f.severity, f.summary,
 	       f.evidence, f.worker, f.asset_ids, COALESCE(f.status, 'pending'), COALESCE(f.report_state, 'none'), f.created_at,
-	       COALESCE(t.description, '') AS task_description, f.evidence_version, f.report_evidence_version,
+	       COALESCE(NULLIF(t.description, ''), (SELECT ta.task_description FROM task_archives ta WHERE ta.task_id = f.task_id LIMIT 1), '') AS task_description, f.evidence_version, f.report_evidence_version,
 	       f.poe_level, COALESCE(f.verification_status, 'unverified'), COALESCE(f.verification_note, ''),
 	       f.counterevidence, f.confidence_rationale,
  (SELECT count(*) FROM finding_traffic_bindings b WHERE b.finding_id=f.id)`
@@ -276,9 +280,12 @@ func (f FindingFilter) where() (string, []any) {
 			args = append(args, assetIDContainments(f.companyAssetIDs))
 			anchored = fmt.Sprintf("f.asset_ids @> ANY($%d::jsonb[])", len(args))
 		}
-		// No live asset: attributed through the task's company scope only.
+		// Match via anchored company assets, explicit findings.company_id (survives task archiving),
+		// or fallback to live task_scope when no live asset is linked.
 		args = append(args, f.companyID)
+		p := len(args)
 		conds = append(conds, fmt.Sprintf(`(%s
+			OR f.company_id = $%d
 			OR ((
 				jsonb_array_length(COALESCE(f.asset_ids, '[]'::jsonb)) = 0
 				OR NOT EXISTS (
@@ -288,7 +295,7 @@ func (f FindingFilter) where() (string, []any) {
 			) AND EXISTS (
 				SELECT 1 FROM task_scope ts
 				WHERE ts.task_id = f.task_id AND ts.kind = 'company' AND ts.company_id = $%d
-			)))`, anchored, len(args)))
+			)))`, anchored, p, p))
 	}
 	if query := strings.TrimSpace(f.Query); query != "" {
 		escaped := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(query)
@@ -415,8 +422,8 @@ func (d *DB) ListFindingGroups(f FindingFilter, page, pageSize int) ([]FindingGr
 		return nil, 0, 0, err
 	}
 	where, args := f.where()
-	grouped := ` FROM findings f LEFT JOIN tasks t ON f.task_id=t.id` + where +
-		` GROUP BY t.id, t.name, t.description, t.status, t.paused, t.queued`
+	grouped := ` FROM findings f LEFT JOIN tasks t ON f.task_id=t.id LEFT JOIN task_archives ta ON ta.task_id=f.task_id` + where +
+		` GROUP BY t.id, t.name, t.description, t.status, t.paused, t.queued, t.archived_at, ta.task_name, ta.task_description`
 
 	var groupTotal, findingTotal int
 	countQuery := `SELECT COUNT(*), COALESCE(SUM(finding_count),0) FROM (` +
@@ -433,8 +440,9 @@ func (d *DB) ListFindingGroups(f FindingFilter, page, pageSize int) ([]FindingGr
 		order = `MAX(CASE f.severity WHEN 'critical' THEN 4 WHEN 'high' THEN 3 WHEN 'medium' THEN 2 WHEN 'low' THEN 1 ELSE 0 END) DESC, MAX(f.created_at) DESC, t.id DESC NULLS LAST`
 	}
 	pageArgs := append(append([]any{}, args...), pageSize, (page-1)*pageSize)
-	query := fmt.Sprintf(`SELECT t.id, COALESCE(t.name,''), COALESCE(t.description,''), COALESCE(
+	query := fmt.Sprintf(`SELECT t.id, COALESCE(NULLIF(t.name,''), ta.task_name, ''), COALESCE(NULLIF(t.description,''), ta.task_description, ''), COALESCE(
 		CASE
+			WHEN t.archived_at IS NOT NULL THEN 'archived'
 			WHEN t.status IN ('done','failed','timeout') THEN t.status
 			WHEN t.queued THEN 'queued'
 			WHEN t.paused THEN 'paused'
@@ -706,10 +714,13 @@ func (d *DB) FindingStatsForCompany(company string) (*FindingStats, error) {
 		return nil, err
 	}
 
-	// Task dropdown: tasks that have findings, with description (empty after the
-	// task is deleted; the frontend falls back to the id) and count, the most
-	// recently found first.
-	trows, err := d.Query(`SELECT f.task_id, COALESCE(t.name, ''), COALESCE(t.description, ''), COUNT(*)`+from+and+`f.task_id IS NOT NULL
+	// Task dropdown: tasks that have findings, with description (falling back to
+	// task_archives when the task was archived) and count, most recently found first.
+	trows, err := d.Query(`SELECT f.task_id,
+		COALESCE(NULLIF(t.name, ''), MAX(ta.task_name), ''),
+		COALESCE(NULLIF(t.description, ''), MAX(ta.task_description), ''),
+		COUNT(*)
+		FROM findings f LEFT JOIN tasks t ON f.task_id = t.id LEFT JOIN task_archives ta ON ta.task_id = f.task_id`+and+`f.task_id IS NOT NULL
 		GROUP BY f.task_id, t.name, t.description
 		ORDER BY MAX(f.created_at) DESC`, args...)
 	if err != nil {
@@ -729,7 +740,7 @@ func (d *DB) FindingStatsForCompany(company string) (*FindingStats, error) {
 	if strings.TrimSpace(company) != "" {
 		return st, nil
 	}
-	archived, err := d.archivedTaskAggregates()
+	archived, err := d.archivedColdFindingAggregates()
 	if err != nil {
 		return nil, err
 	}

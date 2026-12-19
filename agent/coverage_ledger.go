@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/Autumn-27/artex/db"
 	actool "github.com/Autumn-27/norma/tool"
@@ -37,6 +38,13 @@ func (t *ToolSet) recordCoverage() actool.CoreTool {
 			e := raw.CoverageEntry
 			e.Outcome = strings.ToLower(strings.TrimSpace(e.Outcome))
 			e.Worker, e.IntentID = t.worker, t.ownerNode
+			if raw.RevisitAfterDays > 0 {
+				if raw.RevisitAfterDays > 3650 {
+					raw.RevisitAfterDays = 3650
+				}
+				ts := time.Now().AddDate(0, 0, raw.RevisitAfterDays)
+				e.RevisitAfter = &ts
+			}
 			exhaustClaim := isRouteDiscoveryRiskArea(e.RiskArea) && (e.Outcome == db.OutcomeNoIssueFound || e.Outcome == db.OutcomeRuledOut)
 			if raw.DiscoveryArtifact != nil || exhaustClaim {
 				if raw.DiscoveryArtifact == nil {
@@ -92,6 +100,7 @@ func recordCoverageSchema() map[string]any {
 		"outcome":            map[string]any{"type": "string", "enum": []string{db.OutcomeReported, db.OutcomeNoIssueFound, db.OutcomeRuledOut, db.OutcomeNotApplicable, db.OutcomeNeedsFollowUp}, "description": "result for this surface and risk class"},
 		"evidence":           bounded("required for no_issue_found: a fact id, intent id or traffic id that shows the test", db.MaxCoverageEvidence),
 		"reason":             bounded("required for ruled_out and not_applicable: why", db.MaxCoverageReason),
+		"revisit_after_days": intp("optional: days until this surface should be revisited in future runs (default global staleness is 90 days)"),
 		"discovery_artifact": artifact,
 	}, "surface", "risk_area", "outcome")
 }

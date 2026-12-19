@@ -230,6 +230,9 @@ func openWithMigrations(dsn string, migrations fs.FS) (*DB, error) {
 		if err := applyMigrations(context.Background(), conn, migrations); err != nil {
 			return fmt.Errorf("apply migrations: %w", err)
 		}
+		if err := ensureCompanyKnowledgeSchema(context.Background(), conn); err != nil {
+			return fmt.Errorf("apply company knowledge schema: %w", err)
+		}
 		if err := d.seedBuiltins(); err != nil {
 			return fmt.Errorf("seed builtins: %w", err)
 		}
@@ -238,6 +241,11 @@ func openWithMigrations(dsn string, migrations fs.FS) (*DB, error) {
 	if err != nil {
 		sqlDB.Close()
 		return nil, err
+	}
+	if v, _, _ := d.GetSetting("company_knowledge_backfill_v1"); v != "true" {
+		if err := d.BackfillCompanyKnowledge(context.Background()); err == nil {
+			_ = d.SetSetting("company_knowledge_backfill_v1", "true")
+		}
 	}
 	if dsn == suffixedTestDSN {
 		testSchemaReady.Store(true)

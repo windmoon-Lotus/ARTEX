@@ -23,6 +23,18 @@ func (d *DB) archivedTaskAggregates() ([]taskArchiveAggregate, error) {
 	if err != nil {
 		return nil, err
 	}
+	return decodeArchiveAggregates(rawItems)
+}
+
+func (d *DB) archivedColdFindingAggregates() ([]taskArchiveAggregate, error) {
+	rawItems, err := d.ArchivedColdFindingStats()
+	if err != nil {
+		return nil, err
+	}
+	return decodeArchiveAggregates(rawItems)
+}
+
+func decodeArchiveAggregates(rawItems []json.RawMessage) ([]taskArchiveAggregate, error) {
 	out := make([]taskArchiveAggregate, 0, len(rawItems))
 	for _, raw := range rawItems {
 		var item taskArchiveAggregate

@@ -331,31 +331,62 @@ func (t *ToolSet) triageDuplicate(ctx context.Context, in db.RecordFindingInput)
 		slog.Warn("[triage] skip: failed to list findings", "nodes", len(nodes), "err", err)
 		return DuplicateAnswer{}, false
 	}
-	if len(nodes) == 0 {
-		slog.Info("[triage] skip: no existing findings", "nodes", 0)
-		return DuplicateAnswer{}, false
+	if len(nodes) > 0 {
+		if err := t.ts.PopulateFindingTrafficIDs(nodes); err != nil {
+			slog.Warn("[triage] populate finding ids failed", "err", err)
+		}
 	}
-	// Findings from independently created tasks on the same assets are NOT in the
-	// own-task pool (task_relations only links spawned tasks), yet they are exactly
-	// the duplicates a human would merge. The candidate's own asset ids are the join.
-	if len(in.AssetIDs) > 0 {
-		if cross, err := t.ts.FindingsSharingAssets(in.AssetIDs, t.taskID, triageMaxExisting); err == nil {
-			seen := make(map[int64]bool, len(nodes))
-			for _, n := range nodes {
-				seen[n.ID] = true
+	seenFinding := make(map[int64]bool, len(nodes))
+	seenNode := make(map[int64]bool, len(nodes))
+	for _, n := range nodes {
+		if n == nil {
+			continue
+		}
+		if n.FindingID > 0 {
+			seenFinding[n.FindingID] = true
+		}
+		if n.ID > 0 {
+			seenNode[n.ID] = true
+		}
+	}
+	appendUnique := func(extra []*db.Node) {
+		for i := len(extra) - 1; i >= 0; i-- {
+			n := extra[i]
+			if n == nil {
+				continue
 			}
-			for _, n := range cross {
-				if n != nil && !seen[n.ID] {
-					nodes = append(nodes, n)
-				}
+			if n.FindingID > 0 && seenFinding[n.FindingID] {
+				continue
+			}
+			if n.ID > 0 && seenNode[n.ID] {
+				continue
+			}
+			if n.FindingID > 0 {
+				seenFinding[n.FindingID] = true
+			}
+			if n.ID > 0 {
+				seenNode[n.ID] = true
+			}
+			nodes = append(nodes, n)
+		}
+	}
+	// Findings from independently created or archived tasks on the same assets or
+	// under the same company must be checked even when this task has 0 findings yet.
+	if len(in.AssetIDs) > 0 {
+		if cross, err := t.ts.FindingsSharingAssets(in.AssetIDs, t.taskID, triageMaxExisting*2); err == nil {
+			appendUnique(cross)
+		}
+	}
+	if taskID := t.effectiveTaskID(); taskID > 0 {
+		if cids, err := t.ts.ResolveTaskCompanyIDs(taskID); err == nil && len(cids) > 0 {
+			if compNodes, err := t.ts.FindingsForCompanies(cids, taskID, triageMaxExisting*3); err == nil {
+				appendUnique(compNodes)
 			}
 		}
 	}
-	// FindingID lives in the findings table, not on the node: without this the
-	// candidate list is built from nodes whose FindingID is still 0 and every
-	// entry is dropped (observed live: "nodes=6, no usable existing findings").
-	if err := t.ts.PopulateFindingTrafficIDs(nodes); err != nil {
-		slog.Warn("[triage] populate finding ids failed", "err", err)
+	if len(nodes) == 0 {
+		slog.Info("[triage] skip: no existing findings", "nodes", 0)
+		return DuplicateAnswer{}, false
 	}
 	existing := triageCandidates(nodes, in)
 	if len(existing) == 0 {
@@ -401,12 +432,12 @@ func withNodeID(ans DuplicateAnswer, existing []TriageCandidate) DuplicateAnswer
 // they are not this task's own.
 func triageCandidates(nodes []*db.Node, in db.RecordFindingInput) []TriageCandidate {
 	usable := make([]*db.Node, 0, len(nodes))
-	for _, n := range nodes {
+	for i := len(nodes) - 1; i >= 0; i-- {
+		n := nodes[i]
 		if n != nil && n.FindingID > 0 {
 			usable = append(usable, n)
 		}
 	}
-	sort.SliceStable(usable, func(i, j int) bool { return usable[i].ID > usable[j].ID })
 	out := make([]TriageCandidate, 0, triageMaxExisting)
 	for _, n := range triageRelevant(usable, in, triageMaxExisting) {
 		var p map[string]any

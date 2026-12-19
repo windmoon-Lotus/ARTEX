@@ -17,6 +17,7 @@ import (
 type TaskCredential struct {
 	ID        int64     `json:"id"`
 	TaskID    int64     `json:"task_id"`
+	CompanyID *int64    `json:"company_id,omitempty"`
 	Domain    string    `json:"domain"`
 	Username  string    `json:"username"`
 	Password  string    `json:"password"`
@@ -68,18 +69,23 @@ func (d *DB) UpsertTaskCredential(taskID int64, in TaskCredentialInput) (TaskCre
 	if err != nil {
 		return TaskCredential{}, err
 	}
+	companyID, err := ResolveSurfaceCompanyIDTx(d, taskID, in.Domain)
+	if err != nil {
+		return TaskCredential{}, err
+	}
 	var c TaskCredential
 	err = d.QueryRow(`
-		INSERT INTO task_credentials (task_id, domain, username, password, source, note)
-		VALUES ($1, $2, $3, $4, $5, $6)
+		INSERT INTO task_credentials (task_id, company_id, domain, username, password, source, note)
+		VALUES ($1, $2, $3, $4, $5, $6, $7)
 		ON CONFLICT (task_id, domain, username) DO UPDATE
-		SET password = EXCLUDED.password,
-		    source   = EXCLUDED.source,
-		    note     = CASE WHEN EXCLUDED.note = '' THEN task_credentials.note ELSE EXCLUDED.note END,
+		SET company_id = COALESCE(EXCLUDED.company_id, task_credentials.company_id),
+		    password   = EXCLUDED.password,
+		    source     = EXCLUDED.source,
+		    note       = CASE WHEN EXCLUDED.note = '' THEN task_credentials.note ELSE EXCLUDED.note END,
 		    updated_at = now()
-		RETURNING id, task_id, domain, username, password, source, note, created_at, updated_at`,
-		taskID, in.Domain, in.Username, pass, in.Source, in.Note).
-		Scan(&c.ID, &c.TaskID, &c.Domain, &c.Username, &c.Password, &c.Source, &c.Note, &c.CreatedAt, &c.UpdatedAt)
+		RETURNING id, task_id, company_id, domain, username, password, source, note, created_at, updated_at`,
+		taskID, companyID, in.Domain, in.Username, pass, in.Source, in.Note).
+		Scan(&c.ID, &c.TaskID, &c.CompanyID, &c.Domain, &c.Username, &c.Password, &c.Source, &c.Note, &c.CreatedAt, &c.UpdatedAt)
 	c.Password = in.Password
 	return c, err
 }
@@ -92,7 +98,7 @@ func (d *DB) TaskCredentials(taskID int64) ([]TaskCredential, error) {
 
 func (d *DB) TaskCredentialsContext(ctx context.Context, taskID int64) ([]TaskCredential, error) {
 	rows, err := d.QueryContext(ctx, `
-		SELECT id, task_id, domain, username, password, source, note, created_at, updated_at
+		SELECT id, task_id, company_id, domain, username, password, source, note, created_at, updated_at
 		FROM task_credentials WHERE task_id = $1 ORDER BY id`, taskID)
 	if err != nil {
 		return nil, err
@@ -101,7 +107,38 @@ func (d *DB) TaskCredentialsContext(ctx context.Context, taskID int64) ([]TaskCr
 	var out []TaskCredential
 	for rows.Next() {
 		var c TaskCredential
-		if err := rows.Scan(&c.ID, &c.TaskID, &c.Domain, &c.Username, &c.Password, &c.Source, &c.Note, &c.CreatedAt, &c.UpdatedAt); err != nil {
+		if err := rows.Scan(&c.ID, &c.TaskID, &c.CompanyID, &c.Domain, &c.Username, &c.Password, &c.Source, &c.Note, &c.CreatedAt, &c.UpdatedAt); err != nil {
+			return nil, err
+		}
+		if c.Password, err = openSecret(colCredPass, c.Password); err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+// CompanyCredentialsContext returns the latest deduplicated (domain, username)
+// credentials recorded under companyID across other tasks (including archived
+// tasks), strictly isolated to that single company.
+func (d *DB) CompanyCredentialsContext(ctx context.Context, companyID, excludeTaskID int64) ([]TaskCredential, error) {
+	if companyID <= 0 {
+		return nil, nil
+	}
+	rows, err := d.QueryContext(ctx, `
+		SELECT DISTINCT ON (lower(domain), username)
+		       id, task_id, company_id, domain, username, password, source, note, created_at, updated_at
+		FROM task_credentials
+		WHERE company_id = $1 AND task_id <> $2
+		ORDER BY lower(domain), username, updated_at DESC, id DESC`, companyID, excludeTaskID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []TaskCredential
+	for rows.Next() {
+		var c TaskCredential
+		if err := rows.Scan(&c.ID, &c.TaskID, &c.CompanyID, &c.Domain, &c.Username, &c.Password, &c.Source, &c.Note, &c.CreatedAt, &c.UpdatedAt); err != nil {
 			return nil, err
 		}
 		if c.Password, err = openSecret(colCredPass, c.Password); err != nil {
@@ -134,4 +171,8 @@ func (s *ExplorationStore) UpsertTaskCredential(taskID int64, in TaskCredentialI
 
 func (s *ExplorationStore) TaskCredentials(taskID int64) ([]TaskCredential, error) {
 	return s.db.TaskCredentials(taskID)
+}
+
+func (s *ExplorationStore) CompanyCredentials(companyID, excludeTaskID int64) ([]TaskCredential, error) {
+	return s.db.CompanyCredentialsContext(context.Background(), companyID, excludeTaskID)
 }

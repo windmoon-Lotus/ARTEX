@@ -84,6 +84,24 @@ func (s *ExplorationStore) SavePlanningProgress(ctx context.Context, snapshot Pl
 	if state != "active" && state != "waiting" && state != "stalled" && state != "needs_attention" {
 		return fmt.Errorf("invalid planning progress state")
 	}
+	if state == "waiting" {
+		prev, err := s.PlanningProgress(ctx)
+		if err != nil {
+			return err
+		}
+		waitCount := 1
+		if prev.State == "waiting" && prev.Fingerprint == snapshot.Fingerprint {
+			waitCount = prev.Failures + 1
+		}
+		now := time.Now()
+		backoff := PlanningWaitDelay(waitCount)
+		backoffAt := now.Add(backoff)
+		// Preserve an earlier explicit scheduled intent (not_before), but stop
+		// spinning every 10 minutes on unchanged prerequisites with no earlier schedule.
+		if next == nil || (waitCount > 1 && next.Before(backoffAt) && next.Sub(now) >= 9*time.Minute) {
+			next = &backoffAt
+		}
+	}
 	if _, err := s.upsertPlanningProgress(ctx, snapshot, state, reason, next); err != nil {
 		return err
 	}
@@ -119,13 +137,37 @@ func (s *ExplorationStore) RecordPlanningRetry(ctx context.Context, snapshot Pla
 func (s *ExplorationStore) upsertPlanningProgress(ctx context.Context, snapshot PlanningSnapshot, state, reason string, next *time.Time) (int, error) {
 	var failures int
 	err := s.db.QueryRowContext(ctx, `INSERT INTO planner_progress(exploration_id,state,reason,fingerprint,failures,next_check_at)
-        VALUES($1,$2,$3,$4,CASE WHEN $2 IN ('stalled','needs_attention','retrying') THEN 1 ELSE 0 END,$5)
+        VALUES($1,$2,$3,$4,CASE WHEN $2 IN ('stalled','needs_attention','retrying','waiting') THEN 1 ELSE 0 END,$5)
         ON CONFLICT(exploration_id) DO UPDATE SET state=EXCLUDED.state,reason=EXCLUDED.reason,fingerprint=EXCLUDED.fingerprint,
-        failures=CASE WHEN EXCLUDED.state IN ('stalled','needs_attention','retrying') THEN
-           CASE WHEN planner_progress.fingerprint=EXCLUDED.fingerprint THEN planner_progress.failures+1 ELSE 1 END ELSE 0 END,
+        failures=CASE WHEN EXCLUDED.state IN ('stalled','needs_attention','retrying','waiting') THEN
+           CASE WHEN planner_progress.fingerprint=EXCLUDED.fingerprint AND planner_progress.state=EXCLUDED.state THEN planner_progress.failures+1
+                WHEN planner_progress.fingerprint=EXCLUDED.fingerprint AND EXCLUDED.state IN ('stalled','needs_attention','retrying') AND planner_progress.state IN ('stalled','needs_attention','retrying') THEN planner_progress.failures+1
+                ELSE 1 END
+        ELSE 0 END,
         next_check_at=EXCLUDED.next_check_at,updated_at=now()
         RETURNING failures`, s.expID, state, reason, snapshot.Fingerprint, next).Scan(&failures)
 	return failures, err
+}
+
+// planningWaitBackoff spaces out consecutive waiting checks on an unchanged
+// task graph so idle waiting tasks do not burn planner tokens every 10 minutes.
+var planningWaitBackoff = [...]time.Duration{
+	10 * time.Minute,
+	30 * time.Minute,
+	2 * time.Hour,
+	6 * time.Hour,
+}
+
+// PlanningWaitDelay returns the backoff interval for the Nth consecutive wait
+// check on an unchanged graph fingerprint.
+func PlanningWaitDelay(waitCount int) time.Duration {
+	if waitCount <= 1 {
+		return planningWaitBackoff[0]
+	}
+	if waitCount > len(planningWaitBackoff) {
+		return planningWaitBackoff[len(planningWaitBackoff)-1]
+	}
+	return planningWaitBackoff[waitCount-1]
 }
 
 // MaxPlanningFailures bounds the consecutive failed planning cycles on

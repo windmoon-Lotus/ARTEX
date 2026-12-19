@@ -221,8 +221,9 @@ func isDismissedFindingStatus(status string) bool {
 }
 
 // fingerprintDuplicate checks already registered active findings in this task,
-// its directly related tasks, and tasks sharing the same assets for an exact
-// deterministic fingerprint match (#473).
+// its directly related tasks, tasks sharing the same assets, and historical
+// findings (including archived and floating findings) under the same company
+// scope for an exact deterministic fingerprint match (#473).
 func (t *ToolSet) fingerprintDuplicate(in db.RecordFindingInput) (findingFingerprintMatch, bool) {
 	if t.ts == nil {
 		return findingFingerprintMatch{}, false
@@ -236,26 +237,58 @@ func (t *ToolSet) fingerprintDuplicate(in db.RecordFindingInput) (findingFingerp
 		slog.Warn("[dedup] fingerprint lookup skipped: failed to list findings", "err", err)
 		return findingFingerprintMatch{}, false
 	}
+	if len(nodes) > 0 {
+		if err := t.ts.PopulateFindingTrafficIDs(nodes); err != nil {
+			slog.Warn("[dedup] fingerprint lookup skipped: populate finding ids failed", "err", err)
+			return findingFingerprintMatch{}, false
+		}
+	}
+	seenFinding := make(map[int64]bool, len(nodes))
+	seenNode := make(map[int64]bool, len(nodes))
+	for _, n := range nodes {
+		if n == nil {
+			continue
+		}
+		if n.FindingID > 0 {
+			seenFinding[n.FindingID] = true
+		}
+		if n.ID > 0 {
+			seenNode[n.ID] = true
+		}
+	}
+	appendUnique := func(extra []*db.Node) {
+		for _, n := range extra {
+			if n == nil {
+				continue
+			}
+			if n.FindingID > 0 && seenFinding[n.FindingID] {
+				continue
+			}
+			if n.ID > 0 && seenNode[n.ID] {
+				continue
+			}
+			if n.FindingID > 0 {
+				seenFinding[n.FindingID] = true
+			}
+			if n.ID > 0 {
+				seenNode[n.ID] = true
+			}
+			nodes = append(nodes, n)
+		}
+	}
 	if len(in.AssetIDs) > 0 {
 		if cross, err := t.ts.FindingsSharingAssets(in.AssetIDs, t.taskID, 100); err == nil {
-			seen := make(map[int64]bool, len(nodes))
-			for _, n := range nodes {
-				if n != nil {
-					seen[n.ID] = true
-				}
-			}
-			for _, n := range cross {
-				if n != nil && !seen[n.ID] {
-					nodes = append(nodes, n)
-				}
+			appendUnique(cross)
+		}
+	}
+	if taskID := t.effectiveTaskID(); taskID > 0 {
+		if cids, err := t.ts.ResolveTaskCompanyIDs(taskID); err == nil && len(cids) > 0 {
+			if compNodes, err := t.ts.FindingsForCompanies(cids, taskID, 200); err == nil {
+				appendUnique(compNodes)
 			}
 		}
 	}
 	if len(nodes) == 0 {
-		return findingFingerprintMatch{}, false
-	}
-	if err := t.ts.PopulateFindingTrafficIDs(nodes); err != nil {
-		slog.Warn("[dedup] fingerprint lookup skipped: populate finding ids failed", "err", err)
 		return findingFingerprintMatch{}, false
 	}
 	findingIDs := make([]int64, 0, len(nodes))
@@ -272,8 +305,14 @@ func (t *ToolSet) fingerprintDuplicate(in db.RecordFindingInput) (findingFingerp
 		slog.Warn("[dedup] fingerprint lookup skipped: load finding metadata failed", "err", err)
 		return findingFingerprintMatch{}, false
 	}
-	// Check newest first for deterministic match selection.
-	sort.SliceStable(nodes, func(i, j int) bool { return nodes[i].ID > nodes[j].ID })
+	// Check newest first (by FindingID, then NodeID) so archived findings with NodeID=0
+	// participate deterministically alongside live findings.
+	sort.SliceStable(nodes, func(i, j int) bool {
+		if nodes[i].FindingID != nodes[j].FindingID {
+			return nodes[i].FindingID > nodes[j].FindingID
+		}
+		return nodes[i].ID > nodes[j].ID
+	})
 	for _, n := range nodes {
 		if n == nil || n.FindingID <= 0 {
 			continue

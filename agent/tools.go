@@ -1907,29 +1907,41 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 		if a.ForceRegister {
 			slog.Info("[triage] override: force_register set, registering without duplicate check", "candidate", a.Name)
 		} else if dup, ok := t.fingerprintDuplicate(input); ok {
+			note := fmt.Sprintf("Deterministic fingerprint (%s) matched already registered finding_id %d (exploration node %d), so no new finding was created. "+
+				"To extend that finding with new evidence, call update_finding_report with finding_id=%d (it addresses the NODE id, not the findings-table id). "+
+				"If the new evidence is in fact a distinct defect (different endpoint, parameter or root cause), call report_finding again with force_register=true.",
+				dup.Fingerprint, dup.FindingID, dup.NodeID, dup.NodeID)
+			if dup.NodeID == 0 {
+				note = fmt.Sprintf("Deterministic fingerprint (%s) matched historical/archived finding_id %d, so no duplicate finding was created. "+
+					"Use search_company_knowledge to inspect that finding. If the new evidence is in fact a distinct defect (different endpoint, parameter or root cause), call report_finding again with force_register=true.",
+					dup.Fingerprint, dup.FindingID)
+			}
 			res := map[string]any{
 				"duplicate_of_finding_id":      dup.FindingID,
 				"duplicate_of_finding_node_id": dup.NodeID,
 				"dedup_source":                 "fingerprint",
 				"fingerprint":                  dup.Fingerprint,
 				"evidence_status":              "duplicate_not_registered",
-				"note": fmt.Sprintf("Deterministic fingerprint (%s) matched already registered finding_id %d (exploration node %d), so no new finding was created. "+
-					"To extend that finding with new evidence, call update_finding_report with finding_id=%d (it addresses the NODE id, not the findings-table id). "+
-					"If the new evidence is in fact a distinct defect (different endpoint, parameter or root cause), call report_finding again with force_register=true.",
-					dup.Fingerprint, dup.FindingID, dup.NodeID, dup.NodeID),
+				"note":                         note,
 			}
 			raw, _ := json.Marshal(res)
 			return actool.Text(fmt.Sprintf("finding matched existing finding_id %d (node %d, fingerprint %s) — not registered again\n%s", dup.FindingID, dup.NodeID, dup.Fingerprint, raw)), nil
 		} else if ans, ok := t.triageDuplicate(ctx, input); ok && triageDuplicateHit(ans) {
+			note := fmt.Sprintf("Triage matched this finding to already registered finding_id %d (exploration node %d), so no new finding was created. "+
+				"To extend that finding, call update_finding_report with finding_id=%d (it addresses the NODE id, not the findings-table id). "+
+				"If the new evidence is in fact a distinct defect (different endpoint, parameter or root cause), call report_finding again with force_register=true.",
+				ans.DuplicateOf, ans.DuplicateOfNode, ans.DuplicateOfNode)
+			if ans.DuplicateOfNode == 0 {
+				note = fmt.Sprintf("Triage matched this finding to historical/archived finding_id %d, so no duplicate finding was created. "+
+					"Use search_company_knowledge to inspect that finding. If the new evidence is in fact a distinct defect (different endpoint, parameter or root cause), call report_finding again with force_register=true.",
+					ans.DuplicateOf)
+			}
 			res := map[string]any{
 				"duplicate_of_finding_id":      ans.DuplicateOf,
 				"duplicate_of_finding_node_id": ans.DuplicateOfNode,
 				"triage_confidence":            ans.Confidence,
 				"evidence_status":              "duplicate_not_registered",
-				"note": fmt.Sprintf("Triage matched this finding to already registered finding_id %d (exploration node %d), so no new finding was created. "+
-					"To extend that finding, call update_finding_report with finding_id=%d (it addresses the NODE id, not the findings-table id). "+
-					"If the new evidence is in fact a distinct defect (different endpoint, parameter or root cause), call report_finding again with force_register=true.",
-					ans.DuplicateOf, ans.DuplicateOfNode, ans.DuplicateOfNode),
+				"note":                         note,
 			}
 			raw, _ := json.Marshal(res)
 			return actool.Text(fmt.Sprintf("finding matched to existing finding_id %d (node %d, triage confidence %.2f) — not registered again\n%s", ans.DuplicateOf, ans.DuplicateOfNode, ans.Confidence, raw)), nil
@@ -2985,6 +2997,11 @@ func (t *ToolSet) PlannerTools() []actool.CoreTool {
 		// list_untested_assets: query untested assets in this task's scope on demand
 		// (by type + paginated), and decide on supplementary testing yourself.
 		t.listUntestedAssets(),
+		// Cross-run company knowledge, deduplicated coverage gaps, and workstream briefs.
+		t.searchCompanyKnowledge(),
+		t.listCompanyCoverageGaps(),
+		t.getWorkstreamBrief(),
+		t.updateWorkstreamBrief(),
 	}
 }
 

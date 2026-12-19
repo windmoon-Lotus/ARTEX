@@ -196,8 +196,25 @@ func LockFindingEvidenceTx(tx *sql.Tx, findingID int64, version *int64) error {
 		}
 		return err
 	}
-	if err := LockTaskEvidenceTx(tx, taskID.Int64); err != nil {
-		return err
+	if taskID.Valid && taskID.Int64 > 0 {
+		// Findings kept hot after archiving remain editable once the archive is
+		// settled (state='ready'); block only while an archive/restore/delete job
+		// is in flight or the task was hard-deleted without an archive.
+		var deleted, archived sql.NullTime
+		if err := tx.QueryRow(`SELECT deleted_at, archived_at FROM tasks WHERE id=$1 FOR UPDATE`, taskID.Int64).Scan(&deleted, &archived); err != nil {
+			return err
+		}
+		var state string
+		err := tx.QueryRow(`SELECT state FROM task_archives WHERE task_id=$1`, taskID.Int64).Scan(&state)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if deleted.Valid && (!archived.Valid || state != ArchiveReady) {
+			return ErrTaskArchiveState
+		}
+		if err == nil && state != ArchiveFailed && state != ArchiveReady {
+			return ErrTaskArchiveState
+		}
 	}
 	var current int64
 	if err := tx.QueryRow(`SELECT evidence_version FROM findings WHERE id=$1 FOR UPDATE`, findingID).Scan(&current); err != nil {
@@ -443,9 +460,13 @@ VALUES($1,'finding',$2,9,'confirmed',$3) RETURNING id`, in.ExplorationID, string
 	if assets == nil {
 		assets = []int64{}
 	}
+	companyID, err := ResolveFindingCompanyIDTx(tx, in.TaskID, assets)
+	if err != nil {
+		return nil, err
+	}
 	raw, _ := json.Marshal(assets)
-	if err := tx.QueryRow(`INSERT INTO findings(task_id,node_id,vulnclass,name,severity,summary,evidence,worker,asset_ids,counterevidence,confidence_rationale)
-VALUES(NULLIF($1,0),$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING id`, in.TaskID, out.NodeID, in.VulnClass, in.Name, in.Severity, in.Summary, in.Evidence, in.Worker, string(raw), in.Counterevidence, in.ConfidenceRationale).Scan(&out.FindingID); err != nil {
+	if err := tx.QueryRow(`INSERT INTO findings(task_id,node_id,company_id,vulnclass,name,severity,summary,evidence,worker,asset_ids,counterevidence,confidence_rationale)
+VALUES(NULLIF($1,0),$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) RETURNING id`, in.TaskID, out.NodeID, companyID, in.VulnClass, in.Name, in.Severity, in.Summary, in.Evidence, in.Worker, string(raw), in.Counterevidence, in.ConfidenceRationale).Scan(&out.FindingID); err != nil {
 		return nil, err
 	}
 	// Register a push event in the **same transaction**: committing guarantees
@@ -467,7 +488,6 @@ VALUES(NULLIF($1,0),$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING id`, in.TaskID, o
 	if err := AddFindingTrafficTx(tx, out.FindingID, prepared); err != nil {
 		return nil, err
 	}
-	var err error
 	out.Traffic, err = FindingTrafficTx(tx, out.FindingID)
 	return out, err
 }

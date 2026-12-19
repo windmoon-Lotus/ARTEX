@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"strings"
 
 	"github.com/Autumn-27/artex/db"
 	actool "github.com/Autumn-27/norma/tool"
@@ -60,10 +61,40 @@ func (t *ToolSet) saveTaskCredential() actool.CoreTool {
 		})
 }
 
+func (t *ToolSet) mergedTaskCredentials(taskID int64) ([]db.TaskCredential, error) {
+	list, err := t.ts.TaskCredentials(taskID)
+	if err != nil {
+		return nil, err
+	}
+	// Multi-SRC invariant: inherit saved credentials from earlier runs ONLY when
+	// this task is bound to a single company.
+	cids, err := t.ts.ResolveTaskCompanyIDs(taskID)
+	if err != nil || len(cids) != 1 {
+		return list, nil
+	}
+	compCreds, err := t.ts.CompanyCredentials(cids[0], taskID)
+	if err != nil || len(compCreds) == 0 {
+		return list, nil
+	}
+	seen := make(map[string]bool, len(list))
+	for _, c := range list {
+		seen[strings.ToLower(strings.TrimSpace(c.Domain))+"\x00"+c.Username] = true
+	}
+	for _, c := range compCreds {
+		key := strings.ToLower(strings.TrimSpace(c.Domain)) + "\x00" + c.Username
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		list = append(list, c)
+	}
+	return list, nil
+}
+
 func (t *ToolSet) listTaskCredentials() actool.CoreTool {
 	return writeTool(
 		"list_task_credentials",
-		"List this task's test accounts: user-declared accounts (e.g. program-provided aliases; a user-declared entry with an empty password means: register an account on that domain with a strong password, then record it via save_task_credential) plus accounts recorded by earlier runs. Check this BEFORE registering a new account, and use matching entries for authenticated testing.",
+		"List test accounts for this task (plus reusable test accounts saved in earlier runs of the same company, surviving task archiving). Check this BEFORE registering a new account, and use matching entries for authenticated testing.",
 		obj(map[string]any{}),
 		func(_ context.Context, _ json.RawMessage) (actool.Result, error) {
 			if t.ts == nil {
@@ -78,7 +109,7 @@ func (t *ToolSet) listTaskCredentials() actool.CoreTool {
 				}
 				t.taskID = taskID
 			}
-			list, err := t.ts.TaskCredentials(taskID)
+			list, err := t.mergedTaskCredentials(taskID)
 			if err != nil {
 				return actool.Errorf("list_task_credentials failed: " + err.Error()), nil
 			}
@@ -93,9 +124,12 @@ func (t *ToolSet) taskCredentialOverview() []map[string]any {
 	if t.ts == nil || t.taskID <= 0 {
 		return nil
 	}
-	list, err := t.ts.TaskCredentials(t.taskID)
+	list, err := t.mergedTaskCredentials(t.taskID)
 	if err != nil || len(list) == 0 {
 		return nil
+	}
+	if len(list) > 12 {
+		list = list[:12]
 	}
 	out := make([]map[string]any, 0, len(list))
 	for _, c := range list {
@@ -103,6 +137,10 @@ func (t *ToolSet) taskCredentialOverview() []map[string]any {
 			"domain":   c.Domain,
 			"username": c.Username,
 			"source":   c.Source,
+		}
+		if c.TaskID != t.taskID {
+			m["inherited_from_company"] = true
+			m["source_task_id"] = c.TaskID
 		}
 		if c.Note != "" {
 			m["note"] = c.Note
