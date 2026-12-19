@@ -452,6 +452,8 @@ func (s *Server) toolSpawnTask() actool.CoreTool {
 			"description":            strParam("task description (short title)"),
 			"goal":                   strParam("task goal (what to achieve)"),
 			"parent_ref":             strParam("optional: parent task id (for parent-child linking)"),
+			"name":                   map[string]any{"type": "string", "description": "optional: short task display name (e.g. 'Grafana v13.4 Proxy Audit')"},
+			"category_id":            map[string]any{"type": "integer", "description": "optional: task category (workstream) id to bind this task to a persistent workstream brief"},
 			"source_task_ids":        map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": fmt.Sprintf("optional: ids of source tasks to inherit read-only (at most %d). The subtask may read the assets/conclusions those tasks already explored as its starting point; unlike parent_ref's plain parent-child pointer, this is content inheritance.", db.MaxTaskSourceCount)},
 			"company_ids":            map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": fmt.Sprintf("optional: ids of companies to link to this task at creation (at most %d). Populates task_scope from the linked companies and makes the task visible in company-filtered views.", db.MaxTaskCompanyCount)},
 			"llm_profile_id":         map[string]any{"type": "integer", "description": "optional: the LLM profile id this subtask's planner/worker uses (see list_llm_profiles); empty inherits the parent task, then falls back to the global active profile"},
@@ -461,6 +463,8 @@ func (s *Server) toolSpawnTask() actool.CoreTool {
 		}, "description", "goal"),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
+				Name                 string          `json:"name"`
+				CategoryID           *int64          `json:"category_id"`
 				Description          string          `json:"description"`
 				Goal                 string          `json:"goal"`
 				ParentRef            string          `json:"parent_ref"`
@@ -547,7 +551,14 @@ func (s *Server) toolSpawnTask() actool.CoreTool {
 					}
 				}
 			}
+			var catID *int64
+			if a.CategoryID != nil && *a.CategoryID > 0 {
+				id := *a.CategoryID
+				catID = &id
+			}
 			t, err := s.m.CreateTaskWithOptions(a.Description, a.Goal, db.TaskCreateOptions{
+				Name:                 strings.TrimSpace(a.Name),
+				CategoryID:           catID,
 				SourceTaskIDs:        sourceIDs,
 				CompanyIDs:           companyIDs,
 				CompanyScopeByAgent:  true,
@@ -961,35 +972,43 @@ func (s *Server) refreshBuiltinToolSchemas() {
 // and Auto summary tools on existing installations (one-time per flag).
 func (s *Server) seedCompanyKnowledgeTools() {
 	const flag = "company_knowledge_tools_v1"
-	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
-		return
-	}
-	// Refresh list_tasks schema & description so existing DBs expose pagination/filtering.
-	for _, t := range []actool.CoreTool{s.toolListTasks(), s.toolGetTaskSummary(), s.toolGetCompanyBrief()} {
-		schema, _ := json.Marshal(t.InputSchema())
-		_ = s.m.pg.SeedTool(t.Name(), t.Description(), schema, json.RawMessage(`["auto"]`))
-		_ = s.m.pg.RefreshToolDefaults(t.Name(), t.Description(), schema)
-	}
-	// Seed/refresh domain company knowledge tools and record_coverage's revisit_after_days param.
-	targetKeys := map[string]bool{
-		"search_company_knowledge":   true,
-		"list_company_coverage_gaps": true,
-		"get_workstream_brief":       true,
-		"update_workstream_brief":    true,
-		"record_coverage":            true,
-		"list_task_credentials":      true,
-	}
-	for _, sd := range agent.BuiltinToolSeeds() {
-		if !targetKeys[sd.Key] {
-			continue
+	if v, _, _ := s.m.pg.GetSetting(flag); v != "true" {
+		// Refresh list_tasks schema & description so existing DBs expose pagination/filtering.
+		for _, t := range []actool.CoreTool{s.toolListTasks(), s.toolGetTaskSummary(), s.toolGetCompanyBrief()} {
+			schema, _ := json.Marshal(t.InputSchema())
+			_ = s.m.pg.SeedTool(t.Name(), t.Description(), schema, json.RawMessage(`["auto"]`))
+			_ = s.m.pg.RefreshToolDefaults(t.Name(), t.Description(), schema)
 		}
-		schema, _ := json.Marshal(sd.Schema)
-		bindings, _ := json.Marshal(sd.Agents)
-		_ = s.m.pg.SeedTool(sd.Key, sd.Desc, schema, bindings)
-		_ = s.m.pg.RefreshToolDefaults(sd.Key, sd.Desc, schema)
+		// Seed/refresh domain company knowledge tools and record_coverage's revisit_after_days param.
+		targetKeys := map[string]bool{
+			"search_company_knowledge":   true,
+			"list_company_coverage_gaps": true,
+			"get_workstream_brief":       true,
+			"update_workstream_brief":    true,
+			"record_coverage":            true,
+			"list_task_credentials":      true,
+		}
+		for _, sd := range agent.BuiltinToolSeeds() {
+			if !targetKeys[sd.Key] {
+				continue
+			}
+			schema, _ := json.Marshal(sd.Schema)
+			bindings, _ := json.Marshal(sd.Agents)
+			_ = s.m.pg.SeedTool(sd.Key, sd.Desc, schema, bindings)
+			_ = s.m.pg.RefreshToolDefaults(sd.Key, sd.Desc, schema)
+		}
+		_ = s.m.pg.SetSetting(flag, "true")
+		log.Printf("[tools] seeded/refreshed company knowledge, coverage gap, workstream, and paginated list_tasks tools")
 	}
-	_ = s.m.pg.SetSetting(flag, "true")
-	log.Printf("[tools] seeded/refreshed company knowledge, coverage gap, workstream, and paginated list_tasks tools")
+	const flagV2 = "company_knowledge_tools_v2"
+	if v, _, _ := s.m.pg.GetSetting(flagV2); v != "true" {
+		_ = s.m.pg.AddAgentToToolBinding("worker", []string{"update_workstream_brief"})
+		st := s.toolSpawnTask()
+		schema, _ := json.Marshal(st.InputSchema())
+		_ = s.m.pg.RefreshToolDefaults(st.Name(), st.Description(), schema)
+		_ = s.m.pg.SetSetting(flagV2, "true")
+		log.Printf("[tools] enabled update_workstream_brief for worker and refreshed spawn_task schema (name/category_id)")
+	}
 }
 
 // unbindGoalMetDefault removes goal_met's default "planner" binding ONCE (guarded by

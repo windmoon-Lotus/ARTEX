@@ -773,11 +773,13 @@ func (t *ToolSet) WorkerTools() []actool.CoreTool {
 		t.leaseStatus(),
 		t.waitForLease(),
 		t.taskBriefTool(),
-		// Cross-run company knowledge (read-only for workers so they can check
-		// historical findings, negative coverage conclusions, and workstream briefs).
+		// Cross-run company knowledge (workers can query historical findings, negative
+		// coverage conclusions, and workstream briefs, and distill wrap-up conclusions
+		// back into their task's scoped workstream brief).
 		t.searchCompanyKnowledge(),
 		t.listCompanyCoverageGaps(),
 		t.getWorkstreamBrief(),
+		t.updateWorkstreamBrief(),
 		// The following tools are still [not given] to workers, reserved for
 		// planner/main (reading context, cross-work retrospection are planning duties; a
 		// worker only executes and writes back its single intent):
