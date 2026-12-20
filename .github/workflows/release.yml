@@ -82,7 +82,7 @@ jobs:
 
   # ③ Collect all zips → create the GitHub Release
   release:
-    needs: [binaries, sandbox-images]
+    needs: [binaries]
     runs-on: ubuntu-latest
     permissions:
       contents: write # create the Release (softprops/action-gh-release)
@@ -180,7 +180,7 @@ jobs:
       - uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         id: meta
         with:
-          images: ghcr.io/baarai/artex-${{ matrix.name }}
+          images: ghcr.io/${{ github.repository_owner }}/artex-${{ matrix.name }}
           tags: |
             type=ref,event=tag
             type=semver,pattern={{version}}
@@ -199,10 +199,11 @@ jobs:
           provenance: true
           sbom: true
       - name: Verify the image pulls anonymously
-        if: github.event_name == 'push'
+        if: github.event_name == 'push' && github.repository == 'baarai/artex'
         run: |
           tag="${GITHUB_REF_NAME}"
-          image="ghcr.io/baarai/artex-${{ matrix.name }}:${tag}"
+          owner="${GITHUB_REPOSITORY_OWNER,,}"
+          image="ghcr.io/${owner}/artex-${{ matrix.name }}:${tag}"
           cfg="$(mktemp -d)"
           for attempt in 1 2 3; do
             if DOCKER_CONFIG="$cfg" docker manifest inspect "$image" >/dev/null; then
@@ -269,7 +270,7 @@ jobs:
       # anonymous pull is denied until the package visibility is set to Public.
       # Use an empty Docker config so the registry login above cannot mask it.
       - name: Verify the image pulls anonymously
-        if: github.event_name == 'push'
+        if: github.event_name == 'push' && github.repository == 'baarai/artex'
         run: |
           repo="${GITHUB_REPOSITORY,,}"
           tag="${GITHUB_REF_NAME}"
